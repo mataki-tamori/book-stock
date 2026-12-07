@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ISBN検索 | BOOK STOCK</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; }
+    body { margin: 0; background: #191b1e; color: #f5f5f5; }
+    main { max-width: 32rem; margin: 0 auto; padding: 2rem 1.25rem; }
+    h1 { color: #d6b581; font-size: 1.25rem; letter-spacing: .08em; }
+    h2 { font-size: 1.6rem; }
+    form { display: grid; gap: .65rem; }
+    input, button { box-sizing: border-box; min-height: 48px; border-radius: .5rem; padding: .65rem .85rem; font: inherit; }
+    input { width: 100%; border: 1px solid #888; background: #24272b; color: inherit; }
+    button { border: 0; background: #d6b581; color: #191b1e; font-weight: 700; cursor: pointer; }
+    button:disabled { opacity: .65; cursor: wait; }
+    input:focus-visible, button:focus-visible, a:focus-visible { outline: 2px solid #f5f5f5; outline-offset: 3px; }
+    .hint { margin: 0; color: #c7c7c7; font-size: .9rem; }
+    article { margin-top: 1rem; padding: 1rem; border: 1px solid #555; border-radius: .75rem; background: #24272b; }
+    h3, dl { margin: 0; }
+    dl { display: grid; grid-template-columns: auto 1fr; gap: .35rem 1rem; margin-block: .75rem; }
+    dt { color: #c7c7c7; }
+    dd { margin: 0; overflow-wrap: anywhere; }
+    a { color: #d6b581; }
+    #bookshelf { margin-top: 2rem; border-top: 1px solid #555; }
+    #results article button { width: 100%; }
+    #start-camera { width: 100%; margin-bottom: 1rem; }
+    #camera-panel { margin-bottom: 1rem; }
+    #camera-panel video { display: block; width: 100%; max-height: 16rem; background: #111; border-radius: .75rem; object-fit: contain; }
+    #stop-camera { width: 100%; margin-top: .65rem; background: #34383e; color: #f5f5f5; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>BOOK STOCK</h1>
+    <h2>ISBNで書籍を検索</h2>
+    <button id="start-camera" type="button">カメラでISBNを読み取る</button>
+    <div id="camera-panel" hidden>
+      <video id="camera-preview" autoplay muted playsinline aria-label="背面カメラの映像"></video>
+      <button id="stop-camera" type="button">カメラを閉じる</button>
+    </div>
+    <p id="camera-status" role="status" aria-atomic="true"></p>
+    <form id="lookup">
+      <label for="isbn">ISBN（13桁）</label>
+      <input id="isbn" type="text" inputmode="numeric" autocomplete="off"
+        spellcheck="false" aria-describedby="hint" placeholder="978-4-569-66795-9">
+      <p class="hint" id="hint">検索するとISBNを国立国会図書館サーチに送信します。</p>
+      <button type="submit">検索</button>
+    </form>
+    <p id="status" role="status" aria-atomic="true"></p>
+    <section id="results" aria-label="検索結果"></section>
+    <section id="bookshelf" aria-labelledby="bookshelf-title">
+      <h2 id="bookshelf-title">本棚</h2>
+      <p id="shelf-status" role="status">本棚を読み込み中です。</p>
+      <div id="owned-books"></div>
+    </section>
+  </main>
+  <script src="vendor/zxing-browser-0.1.5.min.js"></script>
+  <script>
+    const form = document.querySelector('#lookup');
+    const input = document.querySelector('#isbn');
+    const button = form.querySelector('button');
+    const status = document.querySelector('#status');
+    const results = document.querySelector('#results');
+    const shelfStatus = document.querySelector('#shelf-status');
+    const ownedBooks = document.querySelector('#owned-books');
+    const startCamera = document.querySelector('#start-camera');
+    const stopCamera = document.querySelector('#stop-camera');
+    const cameraPanel = document.querySelector('#camera-panel');
+    const preview = document.querySelector('#camera-preview');
+    const cameraStatus = document.querySelector('#camera-status');
+    const dc = 'http://purl.org/dc/elements/1.1/';
+    const dcTerms = 'http://purl.org/dc/terms/';
+    const dcNdl = 'http://ndl.go.jp/dcndl/terms/';
+
+    function normalizeIsbn(value) {
+      return value.normalize('NFKC').replace(/[\s\-‐‑‒–—−ー]/gu, '');
+    }
+
+    function isValidIsbn(isbn) {
+      if (!/^97[89]\d{10}$/.test(isbn)) return false;
+      const sum = [...isbn].reduce((total, digit, index) =>
+        total + Number(digit) * (index % 2 === 0 ? 1 : 3), 0);
+      return sum % 10 === 0;
+    }
+
+    let cameraSession = null;
+
+    function closeCamera(message) {
+      if (!cameraSession || cameraSession.closed) return;
+      const session = cameraSession;
+      session.closed = true;
+      session.controls?.stop();
+      session.stream?.getTracks().forEach(track => track.stop());
+      preview.srcObject = null;
+      cameraPanel.hidden = true;
+      cameraStatus.textContent = message;
+      if (!session.opening) {
+        cameraSession = null;
+        startCamera.disabled = false;
+      }
+    }
+
+    startCamera.addEventListener('click', async () => {
+      if (cameraSession || button.disabled) return;
+      if (!navigator.mediaDevices?.getUserMedia) {
+        cameraStatus.textContent = 'カメラを使うにはHTTPSで開いてください。ISBNの手入力もできます。';
+        return;
+      }
+      if (!window.ZXingBrowser) {
+        cameraStatus.textContent = '読み取り機能を読み込めませんでした。ISBNを手入力してください。';
+        return;
+      }
+
+      const session = { opening: true, closed: false };
+      cameraSession = session;
+      startCamera.disabled = true;
+      cameraPanel.hidden = false;
+      cameraStatus.textContent = '裏表紙の978または979から始まるバーコードを映してください。';
+      try {
+        session.stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: { facingMode: { ideal: 'environment' } },
+        });
+        if (session.closed) {
+          session.stream.getTracks().forEach(track => track.stop());
+          return;
+        }
+        const { BrowserMultiFormatReader, BarcodeFormat } = window.ZXingBrowser;
+        const reader = new BrowserMultiFormatReader();
+        reader.possibleFormats = [BarcodeFormat.EAN_13];
+        session.controls = await reader.decodeFromStream(session.stream, preview, result => {
+          if (session.closed || !result) return;
+          const isbn = normalizeIsbn(result.getText());
+          if (!isValidIsbn(isbn)) return;
+          closeCamera('ISBNを読み取りました。');
+          input.value = isbn;
+          form.requestSubmit();
+        });
+        if (session.closed) session.controls.stop();
+      } catch (error) {
+        closeCamera(error.name === 'NotAllowedError'
+          ? 'カメラの使用が許可されていません。許可設定を確認するか、ISBNを手入力してください。'
+          : 'カメラを開始できませんでした。ISBNを手入力してください。');
+      } finally {
+        session.opening = false;
+        if (session.closed) {
+          cameraSession = null;
+          startCamera.disabled = false;
+        }
+      }
+    });
+
+    stopCamera.addEventListener('click', () => closeCamera(''));
+    window.addEventListener('pagehide', () => closeCamera(''));
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) closeCamera('');
+    });
+
+    function readFields(item, namespace, name) {
+      const values = [...item.getElementsByTagNameNS(namespace, name)]
+        .map(element => element.textContent.trim()).filter(Boolean);
+      return [...new Set(values)].join('、');
+    }
+
+    function readRecord(item, isbn) {
+      return {
+        isbn,
+        title: readFields(item, null, 'title') || readFields(item, dc, 'title') || '書名不明',
+        author: readFields(item, dc, 'creator'),
+        publisher: readFields(item, dc, 'publisher'),
+        volume: readFields(item, dcNdl, 'volume'),
+        publication: readFields(item, dc, 'date') || readFields(item, dcTerms, 'issued'),
+      };
+    }
+
+    function showRecord(book) {
+      const card = document.createElement('article');
+      const title = document.createElement('h3');
+      title.textContent = book.title;
+      const details = document.createElement('dl');
+      const fields = [
+        ['著者', book.author],
+        ['出版社', book.publisher],
+        ['巻', book.volume],
+        ['出版時期', book.publication],
+        ['ISBN', book.isbn],
+      ];
+      for (const [label, value] of fields) {
+        if (!value) continue;
+        const term = document.createElement('dt');
+        const description = document.createElement('dd');
+        term.textContent = label;
+        description.textContent = value;
+        details.append(term, description);
+      }
+      card.append(title, details);
+      return card;
+    }
+
+    function openDatabase() {
+      return new Promise((resolve, reject) => {
+        const request = indexedDB.open('book-stock', 1);
+        request.onupgradeneeded = () => {
+          request.result.createObjectStore('books', { keyPath: 'isbn' });
+        };
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+    }
+
+    const database = openDatabase();
+
+    async function useBooks(mode, operation) {
+      const db = await database;
+      return new Promise((resolve, reject) => {
+        const transaction = db.transaction('books', mode);
+        const request = operation(transaction.objectStore('books'));
+        transaction.oncomplete = () => resolve(request.result);
+        transaction.onabort = () => reject(request.error || transaction.error);
+      });
+    }
+
+    async function refreshShelf() {
+      try {
+        const books = await useBooks('readonly', store => store.getAll());
+        books.sort((a, b) => b.savedAt - a.savedAt);
+        ownedBooks.replaceChildren(...books.map(showRecord));
+        shelfStatus.textContent = books.length ? books.length + '冊' : '本棚に本がありません。';
+      } catch {
+        shelfStatus.textContent = '本棚を読み込めませんでした。このブラウザで保存が使えるか確認してください。';
+      }
+    }
+
+    function showSearchResult(book) {
+      const card = showRecord(book);
+      const save = document.createElement('button');
+      save.type = 'button';
+      save.textContent = '購入済みとして保存';
+      save.addEventListener('click', async () => {
+        if (button.disabled) return;
+        button.disabled = true;
+        const saveButtons = [...results.querySelectorAll('button')];
+        saveButtons.forEach(control => { control.disabled = true; });
+        try {
+          await useBooks('readwrite', store => store.add({ ...book, savedAt: Date.now() }));
+          status.textContent = '購入済みとして本棚に保存しました。';
+        } catch (error) {
+          if (error?.name !== 'ConstraintError') {
+            status.textContent = '本棚に保存できませんでした。';
+            saveButtons.forEach(control => { control.disabled = false; });
+            return;
+          }
+          status.textContent = 'このISBNの本は登録済みです。';
+        } finally {
+          button.disabled = false;
+        }
+        saveButtons.forEach(control => { control.textContent = '登録済み'; });
+        await refreshShelf();
+      });
+      card.append(save);
+      return card;
+    }
+
+    refreshShelf();
+
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (button.disabled) return;
+      closeCamera('');
+      results.replaceChildren();
+      input.removeAttribute('aria-invalid');
+      const isbn = normalizeIsbn(input.value);
+      if (!isValidIsbn(isbn)) {
+        status.textContent = '裏表紙の978または979から始まる13桁のISBNを確認してください。';
+        input.setAttribute('aria-invalid', 'true');
+        input.focus();
+        return;
+      }
+
+      button.disabled = true;
+      status.textContent = '検索中です。';
+      const owned = await useBooks('readonly', store => store.get(isbn)).catch(() => null);
+      if (owned) {
+        results.append(showRecord(owned));
+        status.textContent = 'このISBNの本は登録済みです。';
+        button.disabled = false;
+        return;
+      }
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 12000);
+      try {
+        const endpoint = new URL('https://ndlsearch.ndl.go.jp/api/opensearch');
+        endpoint.searchParams.set('isbn', isbn);
+        const response = await fetch(endpoint, { signal: controller.signal });
+        if (!response.ok) throw new Error('Search request failed');
+        const xml = new DOMParser().parseFromString(await response.text(), 'application/xml');
+        if (xml.documentElement.localName !== 'rss' || xml.querySelector('parsererror')) {
+          throw new Error('Invalid search response');
+        }
+        const items = [...xml.getElementsByTagName('item')];
+        if (items.length === 0) {
+          status.textContent = 'このISBNの書誌情報が見つかりませんでした。';
+          return;
+        }
+        const source = document.createElement('a');
+        source.href = 'https://ndlsearch.ndl.go.jp/search?keyword=' + encodeURIComponent(isbn);
+        source.textContent = '出典：国立国会図書館サーチ';
+        results.append(source, ...items.map(item => showSearchResult(readRecord(item, isbn))));
+        status.textContent = items.length === 1
+          ? '書誌情報が見つかりました。'
+          : items.length + '件見つかりました。版や出版時期を確認してください。';
+      } catch (error) {
+        status.textContent = error.name === 'AbortError'
+          ? '検索に時間がかかっています。時間をおいてもう一度お試しください。'
+          : '書誌情報を取得できませんでした。通信状態を確認してもう一度お試しください。';
+      } finally {
+        clearTimeout(timeout);
+        button.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
