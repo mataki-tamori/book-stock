@@ -33,6 +33,12 @@
     .volume-choice input { width: auto; min-height: 0; }
     .shelf-delete { background: #432d34; color: #ffdce3; }
     .shelf-delete:disabled { cursor: default; }
+    .backup-panel { margin-top: 1rem; }
+    .backup-panel button, .backup-panel a { margin-top: .65rem; }
+    .backup-panel a { display: block; }
+    .backup-panel a[hidden] { display: none; }
+    .restore-panel { margin-top: 1rem; }
+    .restore-panel label { display: block; margin-bottom: .4rem; }
     .series-edit { margin-top: .65rem; }
     .series-edit summary { cursor: pointer; }
     #bulk-form { margin-top: .75rem; }
@@ -95,6 +101,18 @@
       <p id="shelf-action-status" role="status"></p>
       <p class="hint">本棚の表紙を表示するため、表示する本のISBNをGoogle Booksに送信します。</p>
       <div id="owned-books"></div>
+      <details class="backup-panel">
+        <summary>バックアップ</summary>
+        <button id="prepare-backup" type="button">本棚を書き出す</button>
+        <a id="download-backup" hidden>バックアップをダウンロード</a>
+        <p id="backup-status" role="status" aria-atomic="true"></p>
+        <div class="restore-panel">
+          <label for="restore-file">バックアップから復元</label>
+          <input id="restore-file" type="file" accept=".json,application/json">
+          <p id="restore-status" role="status" aria-atomic="true"></p>
+          <button id="restore-shelf" type="button" hidden disabled>本棚を復元する</button>
+        </div>
+      </details>
     </section>
   </main>
   <script src="vendor/zxing-browser-0.1.5.min.js"></script>
@@ -108,6 +126,12 @@
     const shelfActionStatus = document.querySelector('#shelf-action-status');
     const ownedBooks = document.querySelector('#owned-books');
     const seriesNames = document.querySelector('#series-names');
+    const prepareBackup = document.querySelector('#prepare-backup');
+    const downloadBackup = document.querySelector('#download-backup');
+    const backupStatus = document.querySelector('#backup-status');
+    const restoreFile = document.querySelector('#restore-file');
+    const restoreStatus = document.querySelector('#restore-status');
+    const restoreShelf = document.querySelector('#restore-shelf');
     const bulkForm = document.querySelector('#bulk-form');
     const bulkSeries = document.querySelector('#bulk-series');
     const bulkFirst = document.querySelector('#bulk-first');
@@ -332,6 +356,127 @@
       });
     }
 
+    function createBackup(books, date) {
+      return {
+        format: 'book-stock',
+        version: 1,
+        exportedAt: date.toISOString(),
+        books,
+      };
+    }
+
+    let backupUrl = '';
+
+    function clearBackupLink() {
+      if (backupUrl) URL.revokeObjectURL(backupUrl);
+      backupUrl = '';
+      downloadBackup.hidden = true;
+      downloadBackup.removeAttribute('href');
+    }
+
+    prepareBackup.addEventListener('click', async () => {
+      prepareBackup.disabled = true;
+      clearBackupLink();
+      backupStatus.textContent = '書き出しを準備しています。';
+      try {
+        const books = await useBooks('readonly', store => store.getAll());
+        const date = new Date();
+        const data = JSON.stringify(createBackup(books, date), null, 2);
+        const file = new Blob([data], { type: 'application/json' });
+        backupUrl = URL.createObjectURL(file);
+        downloadBackup.href = backupUrl;
+        downloadBackup.download = 'book-stock-' + date.toISOString().replace(/[:.]/g, '-') + '.json';
+        downloadBackup.hidden = false;
+        backupStatus.textContent = books.length + '冊を書き出せます。ダウンロードを押して保存してください。';
+      } catch {
+        backupStatus.textContent = 'バックアップを準備できませんでした。';
+      } finally {
+        prepareBackup.disabled = false;
+      }
+    });
+
+    window.addEventListener('pagehide', clearBackupLink);
+
+    function readBackup(data) {
+      const backup = JSON.parse(data);
+      if (backup?.format !== 'book-stock' || backup.version !== 1 ||
+          typeof backup.exportedAt !== 'string' || !Number.isFinite(Date.parse(backup.exportedAt)) ||
+          !Array.isArray(backup.books)) {
+        throw new Error('Invalid backup format');
+      }
+      const ids = new Set();
+      const optionalFields = ['author', 'publisher', 'volume', 'publication', 'seriesName'];
+      return backup.books.map(book => {
+        if (!book || typeof book.isbn !== 'string' ||
+            (!isValidIsbn(book.isbn) && !/^volume:(?:\d{1,10}-){3}\d{1,10}$/u.test(book.isbn)) ||
+            ids.has(book.isbn) || typeof book.title !== 'string' || !book.title.trim() ||
+            !Number.isSafeInteger(book.savedAt) || book.savedAt < 0) {
+          throw new Error('Invalid book record');
+        }
+        ids.add(book.isbn);
+        const record = { isbn: book.isbn, title: book.title, savedAt: book.savedAt };
+        for (const field of optionalFields) {
+          if (book[field] === undefined) continue;
+          if (typeof book[field] !== 'string') throw new Error('Invalid book field');
+          record[field] = book[field];
+        }
+        return record;
+      });
+    }
+
+    function replaceShelf(books) {
+      return useBooks('readwrite', store => {
+        const cleared = store.clear();
+        for (const book of books) store.add(book);
+        return cleared;
+      });
+    }
+
+    let restorePreview = null;
+
+    restoreFile.addEventListener('change', async () => {
+      restorePreview = null;
+      restoreShelf.hidden = true;
+      restoreShelf.disabled = true;
+      restoreStatus.textContent = '';
+      const file = restoreFile.files[0];
+      if (!file) return;
+      restoreStatus.textContent = 'バックアップを確認しています。';
+      try {
+        const books = readBackup(await file.text());
+        if (restoreFile.files[0] !== file) return;
+        restorePreview = books;
+        restoreStatus.textContent = books.length + '冊のバックアップです。復元すると現在の本棚を置き換えます。';
+        restoreShelf.hidden = false;
+        restoreShelf.disabled = false;
+      } catch {
+        if (restoreFile.files[0] === file) {
+          restoreStatus.textContent = 'このファイルを読み込めませんでした。現在の本棚はそのままです。';
+        }
+      }
+    });
+
+    restoreShelf.addEventListener('click', async () => {
+      const books = restorePreview;
+      if (!books || restoreShelf.disabled) return;
+      if (!window.confirm('現在の本棚を、このバックアップの' + books.length + '冊で置き換えますか？')) return;
+      restoreShelf.disabled = true;
+      restoreFile.disabled = true;
+      try {
+        await replaceShelf(books);
+        restorePreview = null;
+        restoreFile.value = '';
+        restoreShelf.hidden = true;
+        await refreshShelf();
+        restoreStatus.textContent = books.length + '冊を本棚に復元しました。';
+      } catch {
+        restoreStatus.textContent = '復元できませんでした。現在の本棚はそのままです。';
+        restoreShelf.disabled = false;
+      } finally {
+        restoreFile.disabled = false;
+      }
+    });
+
     const shelfCovers = new IntersectionObserver(entries => {
       for (const { target, isIntersecting } of entries) {
         if (!isIntersecting || !target.isConnected) continue;
@@ -474,6 +619,10 @@
     }
 
     async function refreshShelf() {
+      if (backupUrl) {
+        clearBackupLink();
+        backupStatus.textContent = '';
+      }
       try {
         const books = await useBooks('readonly', store => store.getAll());
         const groups = groupShelf(books);
