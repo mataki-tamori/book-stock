@@ -316,6 +316,42 @@
       return [...groups.values()];
     }
 
+    function summarizeVolumes(books) {
+      const numbers = books.map(book => {
+        const label = (book.volume || '').normalize('NFKC').replace(/\s+/gu, '');
+        const match = /^(?:第|巻)?([0-9]+)巻?$/u.exec(label);
+        const number = match ? Number(match[1]) : 0;
+        return Number.isSafeInteger(number) && number > 0 ? number : 0;
+      });
+      const owned = [...new Set(numbers.filter(Boolean))].sort((a, b) => a - b);
+      const gaps = [];
+      for (let index = 1; index < owned.length; index++) {
+        const first = owned[index - 1] + 1;
+        const last = owned[index] - 1;
+        if (first <= last) gaps.push(first === last ? first + '巻' : first + '〜' + last + '巻');
+      }
+      return { maximum: owned.at(-1), gaps, hasUnnumbered: numbers.includes(0) };
+    }
+
+    function showVolumeSummary(books) {
+      const { maximum, gaps, hasUnnumbered } = summarizeVolumes(books);
+      const details = document.createElement('dl');
+      if (maximum === undefined) return details;
+
+      const fields = [['最大所有巻', maximum + '巻']];
+      if (!hasUnnumbered) {
+        fields.push(['欠番', gaps.length ? gaps.join('、') : 'なし']);
+      }
+      for (const [label, value] of fields) {
+        const term = document.createElement('dt');
+        const description = document.createElement('dd');
+        term.textContent = label;
+        description.textContent = value;
+        details.append(term, description);
+      }
+      return details;
+    }
+
     function showShelfGroup(books) {
       const [representative] = books;
       const card = showRecord(representative);
@@ -339,7 +375,7 @@
         list.append(entry);
       }
       volumes.append(summary, list);
-      card.append(volumes);
+      card.append(showVolumeSummary(books), volumes);
       return card;
     }
 
