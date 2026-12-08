@@ -25,6 +25,12 @@
     a { color: #d6b581; }
     #bookshelf { margin-top: 2rem; border-top: 1px solid #555; }
     #results article button { width: 100%; }
+    .book-cover { margin: 1rem 0; }
+    .book-cover:empty { display: none; }
+    .book-cover a { display: block; width: fit-content; }
+    .book-cover img { display: block; max-width: 100%; }
+    .book-cover .cover-image { max-height: 12rem; }
+    .book-cover .cover-credit { margin-top: .45rem; background: white; }
     #start-camera { width: 100%; margin-bottom: 1rem; }
     #camera-panel { margin-bottom: 1rem; }
     #camera-panel video { display: block; width: 100%; max-height: 16rem; background: #111; border-radius: .75rem; object-fit: contain; }
@@ -45,7 +51,7 @@
       <label for="isbn">ISBN（13桁）</label>
       <input id="isbn" type="text" inputmode="numeric" autocomplete="off"
         spellcheck="false" aria-describedby="hint" placeholder="978-4-569-66795-9">
-      <p class="hint" id="hint">検索するとISBNを国立国会図書館サーチに送信します。</p>
+      <p class="hint" id="hint">検索時にISBNを国立国会図書館サーチとGoogle Booksに送信します。</p>
       <button type="submit">検索</button>
     </form>
     <p id="status" role="status" aria-atomic="true"></p>
@@ -53,6 +59,7 @@
     <section id="bookshelf" aria-labelledby="bookshelf-title">
       <h2 id="bookshelf-title">本棚</h2>
       <p id="shelf-status" role="status">本棚を読み込み中です。</p>
+      <p class="hint">本棚の表紙を表示するため、表示する本のISBNをGoogle Booksに送信します。</p>
       <div id="owned-books"></div>
     </section>
   </main>
@@ -164,6 +171,66 @@
       return [...new Set(values)].join('、');
     }
 
+    function findCover(isbn) {
+      const key = 'ISBN:' + isbn;
+      const url = new URL('https://books.google.com/books');
+      url.search = new URLSearchParams({ bibkeys: key, jscmd: 'viewapi', callback: 'receiveBooks' });
+
+      // Google responds with JavaScript. Give it an isolated origin so it cannot read the shelf.
+      return new Promise(resolve => {
+        const frame = document.createElement('iframe');
+        frame.hidden = true;
+        frame.setAttribute('sandbox', 'allow-scripts');
+        frame.referrerPolicy = 'no-referrer';
+        const timeout = setTimeout(() => finish(null), 6000);
+
+        function finish(book) {
+          clearTimeout(timeout);
+          window.removeEventListener('message', receive);
+          frame.remove();
+          resolve(book);
+        }
+
+        function receive(event) {
+          if (event.source !== frame.contentWindow || event.origin !== 'null') return;
+          const book = event.data?.[key];
+          finish(book?.bib_key === key ? book : null);
+        }
+
+        window.addEventListener('message', receive);
+        frame.srcdoc = `<script>function receiveBooks(books) { parent.postMessage(books, '*'); }<\/script>
+          <script src="${url.href.replaceAll('&', '&amp;')}"><\/script>`;
+        document.body.append(frame);
+      });
+    }
+
+    async function showCover(isbn, target) {
+      const book = await findCover(isbn);
+      if (!target.isConnected || !book?.thumbnail_url || !book.info_url) return;
+
+      const image = document.createElement('img');
+      image.className = 'cover-image';
+      image.alt = '書籍の表紙';
+      const link = document.createElement('a');
+      const credit = document.createElement('img');
+      credit.className = 'cover-credit';
+      credit.alt = 'Powered by Google';
+      credit.src = 'https://books.google.com/googlebooks/images/poweredby.png';
+      if (!book.thumbnail_url.startsWith('https://books.google.com/') ||
+          !book.info_url.startsWith('https://books.google.com/')) return;
+      link.href = book.info_url;
+      link.setAttribute('aria-label', 'Google Booksで書籍情報を見る');
+      link.append(image, credit);
+      image.addEventListener('load', () => target.replaceChildren(link), { once: true });
+      image.src = book.thumbnail_url;
+    }
+
+    function makeCoverSlot() {
+      const cover = document.createElement('div');
+      cover.className = 'book-cover';
+      return cover;
+    }
+
     function readRecord(item, isbn) {
       return {
         isbn,
@@ -222,11 +289,27 @@
       });
     }
 
+    const shelfCovers = new IntersectionObserver(entries => {
+      for (const { target, isIntersecting } of entries) {
+        if (!isIntersecting || !target.isConnected) continue;
+        shelfCovers.unobserve(target);
+        void showCover(target.dataset.isbn, target.querySelector('.book-cover'));
+      }
+    }, { rootMargin: '160px 0px' });
+
     async function refreshShelf() {
       try {
         const books = await useBooks('readonly', store => store.getAll());
         books.sort((a, b) => b.savedAt - a.savedAt);
-        ownedBooks.replaceChildren(...books.map(showRecord));
+        const cards = books.map(book => {
+          const card = showRecord(book);
+          card.dataset.isbn = book.isbn;
+          card.prepend(makeCoverSlot());
+          return card;
+        });
+        shelfCovers.disconnect();
+        ownedBooks.replaceChildren(...cards);
+        cards.forEach(card => shelfCovers.observe(card));
         shelfStatus.textContent = books.length ? books.length + '冊' : '本棚に本がありません。';
       } catch {
         shelfStatus.textContent = '本棚を読み込めませんでした。このブラウザで保存が使えるか確認してください。';
@@ -283,7 +366,9 @@
       status.textContent = '検索中です。';
       const owned = await useBooks('readonly', store => store.get(isbn)).catch(() => null);
       if (owned) {
-        results.append(showRecord(owned));
+        const cover = makeCoverSlot();
+        results.append(cover, showRecord(owned));
+        void showCover(isbn, cover);
         status.textContent = 'このISBNの本は登録済みです。';
         button.disabled = false;
         return;
@@ -307,7 +392,9 @@
         const source = document.createElement('a');
         source.href = 'https://ndlsearch.ndl.go.jp/search?keyword=' + encodeURIComponent(isbn);
         source.textContent = '出典：国立国会図書館サーチ';
-        results.append(source, ...items.map(item => showSearchResult(readRecord(item, isbn))));
+        const cover = makeCoverSlot();
+        results.append(source, cover, ...items.map(item => showSearchResult(readRecord(item, isbn))));
+        void showCover(isbn, cover);
         status.textContent = items.length === 1
           ? '書誌情報が見つかりました。'
           : items.length + '件見つかりました。版や出版時期を確認してください。';
