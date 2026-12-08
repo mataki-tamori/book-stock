@@ -29,8 +29,19 @@
     .series-volumes { margin: .75rem 0 0; }
     .series-volumes summary { cursor: pointer; }
     .series-volumes ul { padding-left: 1.4rem; }
+    .volume-choice { display: inline-flex; align-items: center; gap: .45rem; min-height: 32px; }
+    .volume-choice input { width: auto; min-height: 0; }
+    .shelf-delete { background: #432d34; color: #ffdce3; }
+    .shelf-delete:disabled { cursor: default; }
     .series-edit { margin-top: .65rem; }
     .series-edit summary { cursor: pointer; }
+    #bulk-form { margin-top: .75rem; }
+    #bulk-windows { display: grid; grid-template-columns: 1fr 1fr; gap: .65rem; }
+    #bulk-windows input { margin-top: .3rem; }
+    #bulk-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(5rem, 1fr)); gap: .35rem; }
+    #bulk-list label { display: flex; align-items: center; gap: .35rem; min-height: 44px; }
+    #bulk-list input { width: auto; min-height: 0; }
+    #bulk-save:disabled { cursor: default; }
     .book-cover { margin: 1rem 0; }
     .book-cover:empty { display: none; }
     .book-cover a { display: block; width: fit-content; }
@@ -63,9 +74,25 @@
     <p id="status" role="status" aria-atomic="true"></p>
     <section id="results" aria-label="検索結果"></section>
     <datalist id="series-names"></datalist>
+    <details>
+      <summary>まとめて登録</summary>
+      <form id="bulk-form">
+        <label for="bulk-series">シリーズ名</label>
+        <input id="bulk-series" list="series-names" maxlength="120" required>
+        <div id="bulk-windows">
+          <label>開始巻<input id="bulk-first" type="number" inputmode="numeric" min="1" max="9999" step="1" required></label>
+          <label>終了巻<input id="bulk-last" type="number" inputmode="numeric" min="1" max="9999" step="1" required></label>
+        </div>
+        <button type="submit">登録する巻を選ぶ</button>
+        <div id="bulk-list" aria-label="登録する巻"></div>
+        <p id="bulk-status" role="status" aria-atomic="true"></p>
+        <button id="bulk-save" type="button" hidden disabled>購入済みとしてまとめて保存</button>
+      </form>
+    </details>
     <section id="bookshelf" aria-labelledby="bookshelf-title">
       <h2 id="bookshelf-title">本棚</h2>
       <p id="shelf-status" role="status">本棚を読み込み中です。</p>
+      <p id="shelf-action-status" role="status"></p>
       <p class="hint">本棚の表紙を表示するため、表示する本のISBNをGoogle Booksに送信します。</p>
       <div id="owned-books"></div>
     </section>
@@ -78,8 +105,16 @@
     const status = document.querySelector('#status');
     const results = document.querySelector('#results');
     const shelfStatus = document.querySelector('#shelf-status');
+    const shelfActionStatus = document.querySelector('#shelf-action-status');
     const ownedBooks = document.querySelector('#owned-books');
     const seriesNames = document.querySelector('#series-names');
+    const bulkForm = document.querySelector('#bulk-form');
+    const bulkSeries = document.querySelector('#bulk-series');
+    const bulkFirst = document.querySelector('#bulk-first');
+    const bulkLast = document.querySelector('#bulk-last');
+    const bulkList = document.querySelector('#bulk-list');
+    const bulkStatus = document.querySelector('#bulk-status');
+    const bulkSave = document.querySelector('#bulk-save');
     const startCamera = document.querySelector('#start-camera');
     const stopCamera = document.querySelector('#stop-camera');
     const cameraPanel = document.querySelector('#camera-panel');
@@ -260,7 +295,7 @@
         ['出版社', book.publisher],
         ['巻', book.volume],
         ['出版時期', book.publication],
-        ['ISBN', book.isbn],
+        ['ISBN', isValidIsbn(book.isbn) ? book.isbn : ''],
       ];
       for (const [label, value] of fields) {
         if (!value) continue;
@@ -301,7 +336,7 @@
       for (const { target, isIntersecting } of entries) {
         if (!isIntersecting || !target.isConnected) continue;
         shelfCovers.unobserve(target);
-        void showCover(target.dataset.isbn, target.querySelector('.book-cover'));
+        if (target.dataset.isbn) void showCover(target.dataset.isbn, target.querySelector('.book-cover'));
       }
     }, { rootMargin: '160px 0px' });
 
@@ -316,13 +351,23 @@
       return [...groups.values()];
     }
 
-    function summarizeVolumes(books) {
-      const numbers = books.map(book => {
-        const label = (book.volume || '').normalize('NFKC').replace(/\s+/gu, '');
-        const match = /^(?:第|巻)?([0-9]+)巻?$/u.exec(label);
-        const number = match ? Number(match[1]) : 0;
-        return Number.isSafeInteger(number) && number > 0 ? number : 0;
+    function getVolumeNumber(book) {
+      const label = (book.volume || '').normalize('NFKC').replace(/\s+/gu, '');
+      const match = /^(?:第|巻)?([0-9]+)巻?$/u.exec(label);
+      const number = match ? Number(match[1]) : 0;
+      return Number.isSafeInteger(number) && number > 0 ? number : 0;
+    }
+
+    function sortOwnedVolumes(books) {
+      return [...books].sort((first, second) => {
+        const firstNumber = getVolumeNumber(first) || Infinity;
+        const secondNumber = getVolumeNumber(second) || Infinity;
+        return firstNumber === secondNumber ? 0 : firstNumber - secondNumber;
       });
+    }
+
+    function summarizeVolumes(books) {
+      const numbers = books.map(getVolumeNumber);
       const owned = [...new Set(numbers.filter(Boolean))].sort((a, b) => a - b);
       const gaps = [];
       for (let index = 1; index < owned.length; index++) {
@@ -352,13 +397,50 @@
       return details;
     }
 
+    function deleteBooks(books) {
+      return useBooks('readwrite', store => {
+        const requests = books.map(book => store.delete(book.isbn));
+        return requests.at(-1);
+      });
+    }
+
+    function makeDeleteButton(label, getSelection, seriesName) {
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'shelf-delete';
+      remove.textContent = label;
+      remove.addEventListener('click', async () => {
+        const selected = getSelection();
+        if (!selected.length) return;
+        const titles = selected.slice(0, 8).map(book => book.volume || book.title);
+        if (selected.length > titles.length) {
+          titles.push('ほか' + (selected.length - titles.length) + '冊');
+        }
+        const heading = seriesName ? '「' + seriesName + '」の' : '';
+        if (!window.confirm(heading + selected.length + '冊を本棚から削除しますか？\n' + titles.join('、'))) return;
+
+        shelfActionStatus.textContent = '';
+        remove.disabled = true;
+        try {
+          await deleteBooks(selected);
+          await refreshShelf();
+          shelfActionStatus.textContent = selected.length + '冊を本棚から削除しました。';
+        } catch {
+          shelfActionStatus.textContent = '削除できませんでした。';
+          remove.disabled = false;
+        }
+      });
+      return remove;
+    }
+
     function showShelfGroup(books) {
-      const [representative] = books;
+      const representative = books.find(book => isValidIsbn(book.isbn)) || books[0];
       const card = showRecord(representative);
-      card.dataset.isbn = representative.isbn;
+      if (isValidIsbn(representative.isbn)) card.dataset.isbn = representative.isbn;
       card.prepend(makeCoverSlot());
       if (!representative.seriesName) {
-        card.append(makeSeriesEditor(representative));
+        card.append(makeSeriesEditor(representative),
+          makeDeleteButton('この本を削除', () => [representative]));
         return card;
       }
 
@@ -368,13 +450,25 @@
       const summary = document.createElement('summary');
       summary.textContent = '所有巻（' + books.length + '冊）';
       const list = document.createElement('ul');
-      for (const book of books) {
+      const choices = [];
+      for (const book of sortOwnedVolumes(books)) {
         const entry = document.createElement('li');
-        entry.textContent = book.volume || book.title;
-        entry.append(makeSeriesEditor(book));
+        const label = document.createElement('label');
+        label.className = 'volume-choice';
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        label.append(checkbox, book.volume || book.title);
+        choices.push({ book, checkbox });
+        entry.append(label, makeSeriesEditor(book));
         list.append(entry);
       }
-      volumes.append(summary, list);
+      const selected = () => choices.filter(choice => choice.checkbox.checked).map(choice => choice.book);
+      const remove = makeDeleteButton('選んだ巻を削除', selected, representative.seriesName);
+      remove.disabled = true;
+      list.addEventListener('change', () => {
+        remove.disabled = selected().length === 0;
+      });
+      volumes.append(summary, list, remove);
       card.append(showVolumeSummary(books), volumes);
       return card;
     }
@@ -426,7 +520,7 @@
         fields,
         read() {
           return {
-            seriesName: seriesInput.value.normalize('NFKC').trim().replace(/\s+/gu, ' '),
+            seriesName: normalizeSeriesName(seriesInput.value),
             volume: volumeInput.value.trim(),
           };
         },
@@ -442,6 +536,123 @@
         return request;
       });
     }
+
+    function normalizeSeriesName(value) {
+      return value.normalize('NFKC').trim().replace(/\s+/gu, ' ');
+    }
+
+    function ownedVolumeNumbers(books, seriesName) {
+      return new Set(books.filter(book => book.seriesName === seriesName).map(getVolumeNumber));
+    }
+
+    async function saveNewBooks(books) {
+      let added = 0;
+      await useBooks('readwrite', store => {
+        const request = store.getAll();
+        request.addEventListener('success', () => {
+          const existing = request.result;
+          const isbns = new Set(existing.map(book => book.isbn));
+          const volumes = ownedVolumeNumbers(existing, books[0].seriesName);
+          for (const book of books) {
+            const number = book.seriesName ? getVolumeNumber(book) : 0;
+            if (isbns.has(book.isbn) || (number && volumes.has(number))) continue;
+            store.add(book);
+            isbns.add(book.isbn);
+            if (number) volumes.add(number);
+            added++;
+          }
+        });
+        return request;
+      });
+      return added;
+    }
+
+    let bulkSelection = null;
+
+    function resetBulkSelection() {
+      bulkSelection = null;
+      bulkList.replaceChildren();
+      bulkSave.hidden = true;
+      bulkSave.disabled = true;
+      bulkStatus.textContent = '';
+    }
+
+    function selectedVolumes() {
+      return [...bulkList.querySelectorAll('input:checked')].map(input => Number(input.value));
+    }
+
+    function showBulkCount() {
+      const count = selectedVolumes().length;
+      bulkStatus.textContent = count + '冊を登録します。持っていない巻はチェックを外してください。';
+      bulkSave.disabled = count === 0;
+    }
+
+    for (const field of [bulkSeries, bulkFirst, bulkLast]) {
+      field.addEventListener('input', resetBulkSelection);
+    }
+    bulkList.addEventListener('change', showBulkCount);
+    bulkForm.addEventListener('submit', async event => {
+      event.preventDefault();
+      resetBulkSelection();
+      const seriesName = normalizeSeriesName(bulkSeries.value);
+      const first = bulkFirst.valueAsNumber;
+      const last = bulkLast.valueAsNumber;
+      if (!seriesName || !Number.isInteger(first) || !Number.isInteger(last) ||
+          first < 1 || last > 9999 || last < first || last - first >= 200) {
+        bulkStatus.textContent = 'シリーズ名を入力し、1〜9999巻のうち最大200巻の範囲を指定してください。';
+        return;
+      }
+      const selection = { seriesName };
+      bulkSelection = selection;
+      try {
+        const books = await useBooks('readonly', store => store.getAll());
+        if (bulkSelection !== selection) return;
+        const registered = ownedVolumeNumbers(books, seriesName);
+        for (let volume = first; volume <= last; volume++) {
+          if (registered.has(volume)) continue;
+          const label = document.createElement('label');
+          const checkbox = document.createElement('input');
+          checkbox.type = 'checkbox';
+          checkbox.checked = true;
+          checkbox.value = volume;
+          label.append(checkbox, volume + '巻');
+          bulkList.append(label);
+        }
+        bulkSave.hidden = false;
+        showBulkCount();
+        if (!bulkList.children.length) bulkStatus.textContent = 'この範囲の巻はすべて登録済みです。';
+      } catch {
+        if (bulkSelection === selection) bulkStatus.textContent = '本棚を読み込めませんでした。';
+      }
+    });
+
+    bulkSave.addEventListener('click', async () => {
+      if (bulkSave.disabled || !bulkSelection) return;
+      const { seriesName } = bulkSelection;
+      const volumes = selectedVolumes();
+      if (!volumes.length) return;
+      const savedAt = Date.now();
+      const books = volumes.map(number => ({
+        isbn: 'volume:' + crypto.getRandomValues(new Uint32Array(4)).join('-'),
+        title: seriesName,
+        seriesName,
+        volume: number + '巻',
+        savedAt,
+      }));
+      const controls = [...bulkForm.querySelectorAll('input, button')];
+      controls.forEach(control => { control.disabled = true; });
+      try {
+        const added = await saveNewBooks(books);
+        resetBulkSelection();
+        bulkStatus.textContent = added ? added + '冊を本棚に保存しました。' : '選んだ巻は登録済みです。';
+        await refreshShelf();
+      } catch {
+        bulkStatus.textContent = '本棚に保存できませんでした。';
+      } finally {
+        controls.forEach(control => { control.disabled = false; });
+        bulkSave.disabled = !bulkSelection;
+      }
+    });
 
     function makeSeriesEditor(book) {
       const editor = document.createElement('details');
@@ -502,7 +713,12 @@
         const saveButtons = [...results.querySelectorAll('button')];
         saveButtons.forEach(control => { control.disabled = true; });
         try {
-          await useBooks('readwrite', store => store.add({ ...book, title, ...series.read(), savedAt: Date.now() }));
+          const added = await saveNewBooks([{ ...book, title, ...series.read(), savedAt: Date.now() }]);
+          if (!added) {
+            status.textContent = 'このISBNまたは同じシリーズの巻は登録済みです。';
+            saveButtons.forEach(control => { control.disabled = false; });
+            return;
+          }
           status.textContent = '購入済みとして本棚に保存しました。';
         } catch (error) {
           if (error?.name !== 'ConstraintError') {
