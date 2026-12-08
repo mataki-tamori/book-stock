@@ -25,6 +25,10 @@
     a { color: #d6b581; }
     #bookshelf { margin-top: 2rem; border-top: 1px solid #555; }
     #results article button { width: 100%; }
+    .series-fields { display: grid; gap: .45rem; margin: .75rem 0; padding: .75rem; border: 1px solid #555; }
+    .series-volumes { margin: .75rem 0 0; }
+    .series-volumes summary { cursor: pointer; }
+    .series-volumes ul { padding-left: 1.4rem; }
     .book-cover { margin: 1rem 0; }
     .book-cover:empty { display: none; }
     .book-cover a { display: block; width: fit-content; }
@@ -56,6 +60,7 @@
     </form>
     <p id="status" role="status" aria-atomic="true"></p>
     <section id="results" aria-label="検索結果"></section>
+    <datalist id="series-names"></datalist>
     <section id="bookshelf" aria-labelledby="bookshelf-title">
       <h2 id="bookshelf-title">本棚</h2>
       <p id="shelf-status" role="status">本棚を読み込み中です。</p>
@@ -72,6 +77,7 @@
     const results = document.querySelector('#results');
     const shelfStatus = document.querySelector('#shelf-status');
     const ownedBooks = document.querySelector('#owned-books');
+    const seriesNames = document.querySelector('#series-names');
     const startCamera = document.querySelector('#start-camera');
     const stopCamera = document.querySelector('#stop-camera');
     const cameraPanel = document.querySelector('#camera-panel');
@@ -297,16 +303,51 @@
       }
     }, { rootMargin: '160px 0px' });
 
+    function groupShelf(books) {
+      const groups = new Map();
+      const newestFirst = [...books].sort((a, b) => b.savedAt - a.savedAt);
+      for (const book of newestFirst) {
+        const key = book.seriesName ? 'series:' + book.seriesName : 'isbn:' + book.isbn;
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(book);
+      }
+      return [...groups.values()];
+    }
+
+    function showShelfGroup(books) {
+      const [representative] = books;
+      const card = showRecord(representative);
+      card.dataset.isbn = representative.isbn;
+      card.prepend(makeCoverSlot());
+      if (!representative.seriesName) return card;
+
+      card.querySelector('h3').textContent = representative.seriesName;
+      const volumes = document.createElement('details');
+      volumes.className = 'series-volumes';
+      const summary = document.createElement('summary');
+      summary.textContent = '所有巻（' + books.length + '冊）';
+      const list = document.createElement('ul');
+      for (const book of books) {
+        const entry = document.createElement('li');
+        entry.textContent = book.volume || book.title;
+        list.append(entry);
+      }
+      volumes.append(summary, list);
+      card.append(volumes);
+      return card;
+    }
+
     async function refreshShelf() {
       try {
         const books = await useBooks('readonly', store => store.getAll());
-        books.sort((a, b) => b.savedAt - a.savedAt);
-        const cards = books.map(book => {
-          const card = showRecord(book);
-          card.dataset.isbn = book.isbn;
-          card.prepend(makeCoverSlot());
-          return card;
-        });
+        const groups = groupShelf(books);
+        const cards = groups.map(showShelfGroup);
+        const names = [...new Set(books.map(book => book.seriesName).filter(Boolean))];
+        seriesNames.replaceChildren(...names.map(name => {
+          const option = document.createElement('option');
+          option.value = name;
+          return option;
+        }));
         shelfCovers.disconnect();
         ownedBooks.replaceChildren(...cards);
         cards.forEach(card => shelfCovers.observe(card));
@@ -316,18 +357,58 @@
       }
     }
 
-    function showSearchResult(book) {
+    function showSearchResult(book, { manual = false } = {}) {
       const card = showRecord(book);
+      let titleInput;
+      if (manual) {
+        card.querySelector('h3').textContent = '書名を入力して登録';
+        const titleLabel = document.createElement('label');
+        titleLabel.textContent = '書名（必須）';
+        titleInput = document.createElement('input');
+        titleInput.maxLength = 200;
+        titleInput.required = true;
+        titleLabel.append(titleInput);
+        card.append(titleLabel);
+      }
+      const fields = document.createElement('fieldset');
+      fields.className = 'series-fields';
+      const legend = document.createElement('legend');
+      legend.textContent = 'シリーズにまとめる（任意）';
+      const seriesLabel = document.createElement('label');
+      seriesLabel.textContent = 'シリーズ名';
+      const seriesInput = document.createElement('input');
+      seriesInput.setAttribute('list', 'series-names');
+      seriesInput.maxLength = 120;
+      const volumeLabel = document.createElement('label');
+      volumeLabel.textContent = '巻';
+      const volumeInput = document.createElement('input');
+      volumeInput.placeholder = '例：18巻';
+      volumeInput.maxLength = 40;
+      volumeInput.value = book.volume || '';
+      const hint = document.createElement('p');
+      hint.className = 'hint';
+      hint.textContent = '同じ版には同じシリーズ名を使ってください。版違いは名前に「文庫版」などを付けて区別できます。';
+      seriesLabel.append(seriesInput);
+      volumeLabel.append(volumeInput);
+      fields.append(legend, seriesLabel, volumeLabel, hint);
       const save = document.createElement('button');
       save.type = 'button';
       save.textContent = '購入済みとして保存';
       save.addEventListener('click', async () => {
         if (button.disabled) return;
+        const title = titleInput ? titleInput.value.trim() : book.title;
+        if (!title) {
+          status.textContent = '書名を入力してください。';
+          titleInput.focus();
+          return;
+        }
         button.disabled = true;
         const saveButtons = [...results.querySelectorAll('button')];
         saveButtons.forEach(control => { control.disabled = true; });
         try {
-          await useBooks('readwrite', store => store.add({ ...book, savedAt: Date.now() }));
+          const seriesName = seriesInput.value.normalize('NFKC').trim().replace(/\s+/gu, ' ');
+          const volume = volumeInput.value.trim();
+          await useBooks('readwrite', store => store.add({ ...book, title, seriesName, volume, savedAt: Date.now() }));
           status.textContent = '購入済みとして本棚に保存しました。';
         } catch (error) {
           if (error?.name !== 'ConstraintError') {
@@ -342,8 +423,15 @@
         saveButtons.forEach(control => { control.textContent = '登録済み'; });
         await refreshShelf();
       });
-      card.append(save);
+      card.append(fields, save);
       return card;
+    }
+
+    function offerManualRegistration(isbn, message) {
+      const cover = makeCoverSlot();
+      results.append(cover, showSearchResult({ isbn }, { manual: true }));
+      status.textContent = message;
+      void showCover(isbn, cover);
     }
 
     refreshShelf();
@@ -379,6 +467,10 @@
         const endpoint = new URL('https://ndlsearch.ndl.go.jp/api/opensearch');
         endpoint.searchParams.set('isbn', isbn);
         const response = await fetch(endpoint, { signal: controller.signal });
+        if (response.status === 429) {
+          offerManualRegistration(isbn, '書誌検索が一時的に制限されています。書名を入力して登録できます。');
+          return;
+        }
         if (!response.ok) throw new Error('Search request failed');
         const xml = new DOMParser().parseFromString(await response.text(), 'application/xml');
         if (xml.documentElement.localName !== 'rss' || xml.querySelector('parsererror')) {
@@ -386,7 +478,7 @@
         }
         const items = [...xml.getElementsByTagName('item')];
         if (items.length === 0) {
-          status.textContent = 'このISBNの書誌情報が見つかりませんでした。';
+          offerManualRegistration(isbn, 'このISBNの書誌情報が見つかりませんでした。書名を入力して登録できます。');
           return;
         }
         const source = document.createElement('a');
@@ -399,9 +491,9 @@
           ? '書誌情報が見つかりました。'
           : items.length + '件見つかりました。版や出版時期を確認してください。';
       } catch (error) {
-        status.textContent = error.name === 'AbortError'
-          ? '検索に時間がかかっています。時間をおいてもう一度お試しください。'
-          : '書誌情報を取得できませんでした。通信状態を確認してもう一度お試しください。';
+        offerManualRegistration(isbn, error.name === 'AbortError'
+          ? '書誌検索がタイムアウトしました。書名を入力して登録できます。'
+          : '書誌情報を取得できませんでした。書名を入力して登録できます。');
       } finally {
         clearTimeout(timeout);
         button.disabled = false;
