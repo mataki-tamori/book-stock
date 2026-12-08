@@ -29,6 +29,8 @@
     .series-volumes { margin: .75rem 0 0; }
     .series-volumes summary { cursor: pointer; }
     .series-volumes ul { padding-left: 1.4rem; }
+    .series-edit { margin-top: .65rem; }
+    .series-edit summary { cursor: pointer; }
     .book-cover { margin: 1rem 0; }
     .book-cover:empty { display: none; }
     .book-cover a { display: block; width: fit-content; }
@@ -319,7 +321,10 @@
       const card = showRecord(representative);
       card.dataset.isbn = representative.isbn;
       card.prepend(makeCoverSlot());
-      if (!representative.seriesName) return card;
+      if (!representative.seriesName) {
+        card.append(makeSeriesEditor(representative));
+        return card;
+      }
 
       card.querySelector('h3').textContent = representative.seriesName;
       const volumes = document.createElement('details');
@@ -330,6 +335,7 @@
       for (const book of books) {
         const entry = document.createElement('li');
         entry.textContent = book.volume || book.title;
+        entry.append(makeSeriesEditor(book));
         list.append(entry);
       }
       volumes.append(summary, list);
@@ -357,6 +363,80 @@
       }
     }
 
+    function makeSeriesFields(book) {
+      const fields = document.createElement('fieldset');
+      fields.className = 'series-fields';
+      const legend = document.createElement('legend');
+      legend.textContent = 'シリーズにまとめる（任意）';
+      const seriesLabel = document.createElement('label');
+      seriesLabel.textContent = 'シリーズ名';
+      const seriesInput = document.createElement('input');
+      seriesInput.setAttribute('list', 'series-names');
+      seriesInput.maxLength = 120;
+      seriesInput.value = book.seriesName || '';
+      const volumeLabel = document.createElement('label');
+      volumeLabel.textContent = '巻';
+      const volumeInput = document.createElement('input');
+      volumeInput.placeholder = '例：18巻';
+      volumeInput.maxLength = 40;
+      volumeInput.value = book.volume || '';
+      const hint = document.createElement('p');
+      hint.className = 'hint';
+      hint.textContent = '同じ版には同じシリーズ名を使ってください。版違いは名前に「文庫版」などを付けて区別できます。';
+      seriesLabel.append(seriesInput);
+      volumeLabel.append(volumeInput);
+      fields.append(legend, seriesLabel, volumeLabel, hint);
+      return {
+        fields,
+        read() {
+          return {
+            seriesName: seriesInput.value.normalize('NFKC').trim().replace(/\s+/gu, ' '),
+            volume: volumeInput.value.trim(),
+          };
+        },
+      };
+    }
+
+    function updateBookSeries(isbn, values) {
+      return useBooks('readwrite', store => {
+        const request = store.get(isbn);
+        request.addEventListener('success', () => {
+          if (request.result) store.put({ ...request.result, ...values });
+        });
+        return request;
+      });
+    }
+
+    function makeSeriesEditor(book) {
+      const editor = document.createElement('details');
+      editor.className = 'series-edit';
+      const summary = document.createElement('summary');
+      summary.textContent = 'シリーズ名・巻を修正';
+      const series = makeSeriesFields(book);
+      const save = document.createElement('button');
+      save.type = 'button';
+      save.textContent = '修正を保存';
+      const feedback = document.createElement('p');
+      feedback.setAttribute('role', 'status');
+      save.addEventListener('click', async () => {
+        save.disabled = true;
+        try {
+          const stored = await updateBookSeries(book.isbn, series.read());
+          if (!stored) {
+            feedback.textContent = 'この本は本棚に見つかりませんでした。';
+            return;
+          }
+          await refreshShelf();
+        } catch {
+          feedback.textContent = '修正を保存できませんでした。';
+        } finally {
+          save.disabled = false;
+        }
+      });
+      editor.append(summary, series.fields, save, feedback);
+      return editor;
+    }
+
     function showSearchResult(book, { manual = false } = {}) {
       const card = showRecord(book);
       let titleInput;
@@ -370,27 +450,7 @@
         titleLabel.append(titleInput);
         card.append(titleLabel);
       }
-      const fields = document.createElement('fieldset');
-      fields.className = 'series-fields';
-      const legend = document.createElement('legend');
-      legend.textContent = 'シリーズにまとめる（任意）';
-      const seriesLabel = document.createElement('label');
-      seriesLabel.textContent = 'シリーズ名';
-      const seriesInput = document.createElement('input');
-      seriesInput.setAttribute('list', 'series-names');
-      seriesInput.maxLength = 120;
-      const volumeLabel = document.createElement('label');
-      volumeLabel.textContent = '巻';
-      const volumeInput = document.createElement('input');
-      volumeInput.placeholder = '例：18巻';
-      volumeInput.maxLength = 40;
-      volumeInput.value = book.volume || '';
-      const hint = document.createElement('p');
-      hint.className = 'hint';
-      hint.textContent = '同じ版には同じシリーズ名を使ってください。版違いは名前に「文庫版」などを付けて区別できます。';
-      seriesLabel.append(seriesInput);
-      volumeLabel.append(volumeInput);
-      fields.append(legend, seriesLabel, volumeLabel, hint);
+      const series = makeSeriesFields(book);
       const save = document.createElement('button');
       save.type = 'button';
       save.textContent = '購入済みとして保存';
@@ -406,9 +466,7 @@
         const saveButtons = [...results.querySelectorAll('button')];
         saveButtons.forEach(control => { control.disabled = true; });
         try {
-          const seriesName = seriesInput.value.normalize('NFKC').trim().replace(/\s+/gu, ' ');
-          const volume = volumeInput.value.trim();
-          await useBooks('readwrite', store => store.add({ ...book, title, seriesName, volume, savedAt: Date.now() }));
+          await useBooks('readwrite', store => store.add({ ...book, title, ...series.read(), savedAt: Date.now() }));
           status.textContent = '購入済みとして本棚に保存しました。';
         } catch (error) {
           if (error?.name !== 'ConstraintError') {
@@ -423,7 +481,7 @@
         saveButtons.forEach(control => { control.textContent = '登録済み'; });
         await refreshShelf();
       });
-      card.append(fields, save);
+      card.append(series.fields, save);
       return card;
     }
 
