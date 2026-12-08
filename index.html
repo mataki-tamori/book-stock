@@ -24,6 +24,10 @@
     dd { margin: 0; overflow-wrap: anywhere; }
     a { color: #d6b581; }
     #bookshelf { margin-top: 2rem; border-top: 1px solid #555; }
+    #owned-books { margin-top: .65rem; }
+    .shelf-entry { border-bottom: 1px solid #555; }
+    .shelf-entry > summary { padding: .75rem .5rem; line-height: 1.45; font-weight: 650; cursor: pointer; }
+    .shelf-entry > article { margin: 0 0 .65rem; }
     #results article button { width: 100%; }
     .series-fields { display: grid; gap: .45rem; margin: .75rem 0; padding: .75rem; border: 1px solid #555; }
     .series-volumes { margin: .75rem 0 0; }
@@ -99,7 +103,7 @@
       <h2 id="bookshelf-title">本棚</h2>
       <p id="shelf-status" role="status">本棚を読み込み中です。</p>
       <p id="shelf-action-status" role="status"></p>
-      <p class="hint">本棚の表紙を表示するため、表示する本のISBNをGoogle Booksに送信します。</p>
+      <p class="hint">タイトルを開くと、表紙の表示に使うISBNをGoogle Booksに送信します。</p>
       <div id="owned-books"></div>
       <details class="backup-panel">
         <summary>バックアップ</summary>
@@ -477,14 +481,6 @@
       }
     });
 
-    const shelfCovers = new IntersectionObserver(entries => {
-      for (const { target, isIntersecting } of entries) {
-        if (!isIntersecting || !target.isConnected) continue;
-        shelfCovers.unobserve(target);
-        if (target.dataset.isbn) void showCover(target.dataset.isbn, target.querySelector('.book-cover'));
-      }
-    }, { rootMargin: '160px 0px' });
-
     function groupShelf(books) {
       const groups = new Map();
       const newestFirst = [...books].sort((a, b) => b.savedAt - a.savedAt);
@@ -580,16 +576,28 @@
 
     function showShelfGroup(books) {
       const representative = books.find(book => isValidIsbn(book.isbn)) || books[0];
+      const entry = document.createElement('details');
+      entry.className = 'shelf-entry';
+      const heading = document.createElement('summary');
+      heading.textContent = representative.seriesName || representative.title;
       const card = showRecord(representative);
-      if (isValidIsbn(representative.isbn)) card.dataset.isbn = representative.isbn;
-      card.prepend(makeCoverSlot());
+      const cover = makeCoverSlot();
+      card.querySelector('h3').remove();
+      card.prepend(cover);
+      entry.append(heading, card);
+      if (isValidIsbn(representative.isbn)) {
+        entry.addEventListener('toggle', function loadCover() {
+          if (!entry.open) return;
+          entry.removeEventListener('toggle', loadCover);
+          void showCover(representative.isbn, cover);
+        });
+      }
       if (!representative.seriesName) {
         card.append(makeSeriesEditor(representative),
           makeDeleteButton('この本を削除', () => [representative]));
-        return card;
+        return entry;
       }
 
-      card.querySelector('h3').textContent = representative.seriesName;
       const volumes = document.createElement('details');
       volumes.className = 'series-volumes';
       const summary = document.createElement('summary');
@@ -615,7 +623,7 @@
       });
       volumes.append(summary, list, remove);
       card.append(showVolumeSummary(books), volumes);
-      return card;
+      return entry;
     }
 
     async function refreshShelf() {
@@ -633,9 +641,7 @@
           option.value = name;
           return option;
         }));
-        shelfCovers.disconnect();
         ownedBooks.replaceChildren(...cards);
-        cards.forEach(card => shelfCovers.observe(card));
         shelfStatus.textContent = books.length ? books.length + '冊' : '本棚に本がありません。';
       } catch {
         shelfStatus.textContent = '本棚を読み込めませんでした。このブラウザで保存が使えるか確認してください。';
